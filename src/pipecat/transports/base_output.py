@@ -661,6 +661,7 @@ class BaseOutputTransport(FrameProcessor):
             # back so it plays before the bot is reported as stopped. The
             # audio task reports it as soon as that audio has been played.
             self._stop_after_idle_flush = False
+            self._audio_interruption_id = 0
 
             # The user can provide a single mixer, to be used by the default
             # destination, or a destination/mixer mapping.
@@ -807,6 +808,7 @@ class BaseOutputTransport(FrameProcessor):
             # mixer-only output during the restart, causing an audible gap in
             # the background audio (made worse by telephony serializers that
             # clear the playout buffer on interruptions).
+            self._audio_interruption_id += 1
             self._audio_queue.reset()
             # The same goes for the audio still waiting to fill a chunk.
             self._audio_runs = deque((audio, flag) for audio, flag in self._audio_runs if flag)
@@ -1223,29 +1225,31 @@ class BaseOutputTransport(FrameProcessor):
             if self._stop_after_idle_flush and self._audio_queue.empty():
                 await self._bot_stopped_speaking()
 
-        def _next_frame(self) -> AsyncGenerator[Frame, None]:
+        def _next_frame(self) -> AsyncGenerator[tuple[Frame, int], None]:
             """Generate the next frame for audio processing.
 
             Returns:
-                An async generator yielding frames for processing.
+                An async generator yielding frames and their dequeue interruption IDs.
             """
 
-            async def without_mixer(vad_stop_secs: float) -> AsyncGenerator[Frame, None]:
+            async def without_mixer(
+                vad_stop_secs: float,
+            ) -> AsyncGenerator[tuple[Frame, int], None]:
                 while True:
                     await self._maybe_finish_idle_flush()
                     try:
-                        frame = await asyncio.wait_for(
-                            self._audio_queue.get(), timeout=vad_stop_secs
-                        )
+                        async with asyncio.timeout(vad_stop_secs):
+                            frame = await self._audio_queue.get()
+                            interruption_id = self._audio_interruption_id
                         await self._filter_audio(frame)
                         self._apply_volume(frame)
-                        yield frame
+                        yield frame, interruption_id
                         self._audio_queue.task_done()
                     except TimeoutError:
                         # Fallback: notify the bot stopped speaking upstream if necessary based on timeout.
                         await self._handle_output_idle()
 
-            async def with_mixer(vad_stop_secs: float) -> AsyncGenerator[Frame, None]:
+            async def with_mixer(vad_stop_secs: float) -> AsyncGenerator[tuple[Frame, int], None]:
                 # Caller below only invokes this when `self._mixer` is set.
                 mixer = self._mixer
                 assert mixer is not None
@@ -1255,12 +1259,13 @@ class BaseOutputTransport(FrameProcessor):
                     await self._maybe_finish_idle_flush()
                     try:
                         frame = self._audio_queue.get_nowait()
+                        interruption_id = self._audio_interruption_id
                         await self._filter_audio(frame)
                         self._apply_volume(frame)
                         if isinstance(frame, OutputAudioRawFrame):
                             frame.audio = await mixer.mix(frame.audio)
                             last_frame_time = time.time()
-                        yield frame
+                        yield frame, interruption_id
                         self._audio_queue.task_done()
                     except asyncio.QueueEmpty:
                         # Fallback: notify the bot stopped speaking upstream if necessary based on timeout.
@@ -1274,7 +1279,7 @@ class BaseOutputTransport(FrameProcessor):
                             sample_rate=self._sample_rate,
                             num_channels=self._params.audio_out_channels,
                         )
-                        yield frame
+                        yield frame, self._audio_interruption_id
                         # Allow other asyncio tasks to execute by adding a small sleep
                         # Without this sleep, in task cancellation scenarios, this loop would
                         # continuously return without any delay, leading to 100% CPU utilization
@@ -1299,16 +1304,18 @@ class BaseOutputTransport(FrameProcessor):
 
         async def _audio_task_handler(self):
             """Main audio processing task handler."""
-            async for frame in self._next_frame():
+            async for frame, interruption_id in self._next_frame():
                 # No need to push EndFrame, it's pushed from process_frame().
                 if isinstance(frame, EndFrame):
                     # Send some final silence so words don't cut out.
                     await self._send_silence(self._params.audio_out_end_silence_secs)
                     break
 
-                # Skip frames with no audio data (e.g. filter is buffering).
-                if isinstance(frame, OutputAudioRawFrame) and not frame.audio:
-                    continue
+                if isinstance(frame, OutputAudioRawFrame):
+                    if not frame.audio:
+                        continue
+                    if frame.interruptible and interruption_id != self._audio_interruption_id:
+                        continue
 
                 # Handle frame.
                 await self._handle_frame(frame)
@@ -1320,6 +1327,9 @@ class BaseOutputTransport(FrameProcessor):
                 # Try to send audio to the transport.
                 try:
                     if isinstance(frame, OutputAudioRawFrame):
+                        # A speaking notification can suspend before the audio write starts.
+                        if frame.interruptible and interruption_id != self._audio_interruption_id:
+                            continue
                         push_downstream = await self._write_frame(frame)
                 except Exception as e:
                     logger.error(f"{self} Error writing {frame} to transport: {e}")
