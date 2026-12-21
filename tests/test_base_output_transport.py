@@ -645,6 +645,50 @@ class TestBaseOutputTransportIdleFallback(unittest.IsolatedAsyncioTestCase):
     async def test_idle_fallback_with_mixer_plays_buffered_audio_before_stopping(self):
         await self._assert_idle_plays_tail(mixer=_PassthroughMixer())
 
+    async def test_interruption_during_idle_tail_speaking_notification(self):
+        for mixer in (None, _PassthroughMixer()):
+            for interruptible in (True, False):
+                with self.subTest(mixer=mixer is not None, interruptible=interruptible):
+                    await self._assert_idle_tail_interruption(mixer, interruptible)
+
+    async def _assert_idle_tail_interruption(
+        self, mixer: BaseAudioMixer | None, interruptible: bool
+    ):
+        transport = await _make_transport(mixer=mixer)
+        sender = transport._media_senders[None]
+        sender._bot_speaking_frame_period = 0
+        tail_speaking = asyncio.Event()
+        release_speaking = asyncio.Event()
+        drained = asyncio.Event()
+        barrier = TextFrame("after the idle tail")
+
+        async def write_frame(frame: Frame) -> bool:
+            if isinstance(frame, BotSpeakingFrame) and self._written_bot_audio(transport):
+                tail_speaking.set()
+                await release_speaking.wait()
+            if frame is barrier:
+                drained.set()
+            return True
+
+        transport.write_frame.side_effect = write_frame
+        chunk_size = sender.audio_chunk_size
+        audio = b"\x34\x12" * (chunk_size * 3 // 4)
+        frame = TTSAudioRawFrame(audio=audio, sample_rate=sender.sample_rate, num_channels=1)
+        frame.interruptible = interruptible
+        try:
+            await transport.process_frame(frame, FrameDirection.DOWNSTREAM)
+            await asyncio.wait_for(tail_speaking.wait(), 2)
+            # The sender has dequeued the idle tail but hasn't started its audio write.
+            await transport.process_frame(InterruptionFrame(), FrameDirection.DOWNSTREAM)
+            await transport.process_frame(barrier, FrameDirection.DOWNSTREAM)
+            release_speaking.set()
+            await asyncio.wait_for(drained.wait(), 2)
+
+            expected = audio[:chunk_size] if interruptible else audio.ljust(2 * chunk_size, b"\x00")
+            self.assertEqual(self._written_bot_audio(transport), expected)
+        finally:
+            await transport.cancel(CancelFrame())
+
     async def test_interruption_still_discards_buffered_audio(self):
         transport, sender, audio = await self._speak_one_and_a_half_chunks(mixer=None)
         try:
